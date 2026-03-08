@@ -85,6 +85,8 @@ class GeneImportanceAnalyzer:
             else:
                 # Multiple samples, different classes
                 batch_indices = tf.range(tf.shape(predictions)[0])
+                # Ensure both indices have matching dtype (int32) before stacking
+                target_class = tf.cast(target_class, tf.int32)
                 indices = tf.stack([batch_indices, target_class], axis=1)
                 target_scores = tf.gather_nd(predictions, indices)
         
@@ -239,8 +241,9 @@ class GeneImportanceAnalyzer:
             print(f"Gene importance plot saved to {save_path}")
         
         # Print summary
-        print(f"\nTop {min(10, top_k)} genes:")
-        for i in range(min(10, top_k)):
+        n_print = min(10, len(top_names))
+        print(f"\nTop {n_print} genes:")
+        for i in range(n_print):
             print(f"  {i+1}. {top_names[i]}: {top_scores[i]:.4f}")
         
         return fig

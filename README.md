@@ -69,6 +69,7 @@ streamlit run app.py --server.port 5000
 ### 2. Using the Web Interface
 
 #### Step 1: Load Data
+- A new **Test set proportion** slider in the sidebar lets you specify the fraction of samples reserved for testing.  If the chosen value would yield fewer test examples than there are classes, the app will automatically disable stratified splitting and warn you.
 - **Option A**: Upload your gene expression CSV file
   - Format: Rows = samples, Columns = genes, Required column: `label`
 - **Option B**: Generate synthetic data for testing
@@ -333,5 +334,6 @@ For questions or issues:
 ---
 
 **Note**: This is a research-grade implementation. For clinical applications, additional validation, regulatory compliance, and domain expert review are required.
-#   I n t e l l i g e n t - C a n c e r - C l a s s i f i c a t i o n - U s i n g - G A - P S O - a n d - T r a n s f o r m e r - N e t w o r k s  
+#   I n t e l l i g e n t - C a n c e r - C l a s s i f i c a t i o n - U s i n g - G A - P S O - a n d - T r a n s f o r m e r - N e t w o r k s 
+ 
  

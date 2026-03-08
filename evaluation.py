@@ -118,7 +118,49 @@ class ModelEvaluator:
         
         # Detailed classification report
         print("\nDetailed Classification Report:")
-        print(classification_report(y_true, y_pred, target_names=self.class_names))
+        # `classification_report` can raise a ValueError if the number of
+        # provided `target_names` does not match the number of classes
+        # actually present in `y_true`/`y_pred`.  This is common when a split
+        # or random dataset happens to omit one of the labels that were
+        # originally expected.  We'll handle that gracefully by aligning the
+        # names with the unique labels detected or by falling back to the
+        # report without names.
+        try:
+            # determine unique labels present in the data so we can pass them
+            # explicitly; sklearn will sort them for us
+            labels_present = np.unique(np.concatenate([y_true, y_pred]))
+            # if class_names length matches the number of labels, use them
+            if len(self.class_names) == len(labels_present):
+                report = classification_report(
+                    y_true,
+                    y_pred,
+                    labels=labels_present,
+                    target_names=self.class_names,
+                )
+            else:
+                # generate or trim names to line up with the actual labels
+                if len(self.class_names) > len(labels_present):
+                    adjusted_names = [
+                        self.class_names[int(lbl)] if int(lbl) < len(self.class_names) else f"Class {int(lbl)}"
+                        for lbl in labels_present
+                    ]
+                else:
+                    adjusted_names = [
+                        self.class_names[i] if i < len(self.class_names) else f"Class {i}"
+                        for i in range(len(labels_present))
+                    ]
+                report = classification_report(
+                    y_true,
+                    y_pred,
+                    labels=labels_present,
+                    target_names=adjusted_names,
+                )
+        except ValueError as e:
+            # fallback: omit `target_names` altogether if all else fails
+            print(f"Warning: classification_report name mismatch: {e}")
+            report = classification_report(y_true, y_pred)
+
+        print(report)
         
         return self.metrics
     

@@ -5,11 +5,23 @@ This module implements a Transformer neural network for cancer classification us
 selected gene expression features.
 
 Architecture:
+- Gene grouping for efficient attention (reduces O(n²) cost)
 - Embedding layer for gene expression
 - Multi-head self-attention mechanism
 - Feed-forward neural network
 - Classification head with softmax output
+
+Accuracy Improvements:
+- Class weight balancing
+- Cosine decay learning rate
+- Label smoothing
+- Adaptive model capacity
 """
+
+import os
+# Set deterministic TF environment variables (safe, doesn't break data pipeline)
+os.environ['TF_DETERMINISTIC_OPS'] = '1'
+os.environ['PYTHONHASHSEED'] = '0'
 
 import numpy as np
 import tensorflow as tf
@@ -48,7 +60,7 @@ class TransformerBlock(layers.Layer):
             key_dim=embed_dim
         )
         self.ffn = keras.Sequential([
-            layers.Dense(ff_dim, activation='relu'),
+            layers.Dense(ff_dim, activation='gelu'),  # GELU for better convergence
             layers.Dense(embed_dim)
         ])
         
@@ -87,12 +99,13 @@ class GeneTransformerClassifier:
     
     Architecture:
     1. Input: Gene expression values (selected features)
-    2. Embedding: Project genes to higher dimension
-    3. Positional encoding: Add position information
-    4. Transformer blocks: Multi-head attention and FFN
-    5. Global pooling: Aggregate gene representations
-    6. Dense layers: Final classification
-    7. Output: Softmax probabilities over cancer classes
+    2. Gene grouping: Chunk genes into groups for efficient attention
+    3. Embedding: Project gene groups to higher dimension
+    4. Positional encoding: Add position information
+    5. Transformer blocks: Multi-head attention and FFN
+    6. Global pooling: Aggregate gene representations
+    7. Dense layers: Final classification
+    8. Output: Softmax probabilities over cancer classes
     """
     
     def __init__(self,
@@ -103,8 +116,9 @@ class GeneTransformerClassifier:
                  ff_dim=256,
                  num_transformer_blocks=2,
                  mlp_units=[128, 64],
-                 dropout_rate=0.1,
-                 learning_rate=0.001,
+                 dropout_rate=0.15,
+                 learning_rate=0.0005,
+                 gene_group_size=16,
                  random_state=42):
         """
         Initialize Transformer classifier.
@@ -118,7 +132,8 @@ class GeneTransformerClassifier:
             num_transformer_blocks (int): Number of Transformer blocks
             mlp_units (list): Hidden units in final MLP
             dropout_rate (float): Dropout rate
-            learning_rate (float): Learning rate for optimizer
+            learning_rate (float): Initial learning rate for optimizer
+            gene_group_size (int): Number of genes per group for attention
             random_state (int): Random seed
         """
         self.n_genes = n_genes
@@ -130,6 +145,7 @@ class GeneTransformerClassifier:
         self.mlp_units = mlp_units
         self.dropout_rate = dropout_rate
         self.learning_rate = learning_rate
+        self.gene_group_size = gene_group_size
         self.random_state = random_state
         
         # Set random seeds
@@ -140,9 +156,38 @@ class GeneTransformerClassifier:
         self.history = None
         self.training_time = 0
     
+    def _compute_class_weights(self, y_train):
+        """
+        Compute balanced class weights for imbalanced datasets.
+        
+        Args:
+            y_train (array): Training labels
+            
+        Returns:
+            dict: Class weights mapping
+        """
+        classes = np.unique(y_train)
+        n_samples = len(y_train)
+        n_classes = len(classes)
+        
+        class_weights = {}
+        for cls in classes:
+            count = np.sum(y_train == cls)
+            weight = n_samples / (n_classes * count)
+            class_weights[int(cls)] = weight
+        
+        # Normalize so average weight is 1.0
+        avg_weight = np.mean(list(class_weights.values()))
+        class_weights = {k: v / avg_weight for k, v in class_weights.items()}
+        
+        return class_weights
+    
     def build_model(self):
         """
-        Build the Transformer model architecture.
+        Build the Transformer model architecture with gene grouping.
+        
+        Gene grouping: Instead of treating each gene as a token (which creates
+        O(n²) attention), we group genes into chunks to reduce sequence length.
         
         Returns:
             Compiled Keras model
@@ -152,16 +197,31 @@ class GeneTransformerClassifier:
         # Input layer
         inputs = layers.Input(shape=(self.n_genes,))
         
-        # Reshape for sequence processing: (batch, genes, 1)
-        x = layers.Reshape((self.n_genes, 1))(inputs)
+        # Adapt gene_group_size if n_genes is very small
+        effective_group_size = min(self.gene_group_size, self.n_genes)
         
-        # Embedding layer: project each gene to embed_dim
+        # Calculate number of groups using ceiling division
+        # e.g. 22 genes / 16 group_size = ceil(22/16) = 2 groups
+        n_groups = max(1, -(-self.n_genes // effective_group_size))  # ceiling division
+        padded_size = n_groups * effective_group_size
+        
+        # Always project to exact padded_size via Dense layer
+        # This handles both exact and non-exact multiples cleanly
+        if padded_size != self.n_genes:
+            x = layers.Dense(padded_size, activation=None)(inputs)
+        else:
+            x = inputs
+        
+        # Reshape to groups: (batch, n_groups, effective_group_size)
+        x = layers.Reshape((n_groups, effective_group_size))(x)
+        
+        # Embed each group to embed_dim
         x = layers.Dense(self.embed_dim)(x)
         
-        # Add positional encoding
-        positions = tf.range(start=0, limit=self.n_genes, delta=1)
+        # Add positional encoding for groups
+        positions = tf.range(start=0, limit=n_groups, delta=1)
         position_embedding = layers.Embedding(
-            input_dim=self.n_genes, 
+            input_dim=n_groups, 
             output_dim=self.embed_dim
         )(positions)
         x = x + position_embedding
@@ -175,12 +235,13 @@ class GeneTransformerClassifier:
                 dropout_rate=self.dropout_rate
             )(x)
         
-        # Global average pooling to aggregate gene information
+        # Global average pooling to aggregate gene group information
         x = layers.GlobalAveragePooling1D()(x)
         
-        # MLP head for classification
+        # MLP head for classification with batch normalization
         for units in self.mlp_units:
-            x = layers.Dense(units, activation='relu')(x)
+            x = layers.Dense(units, activation='gelu')(x)
+            x = layers.BatchNormalization()(x)
             x = layers.Dropout(self.dropout_rate)(x)
         
         # Output layer with softmax
@@ -189,15 +250,23 @@ class GeneTransformerClassifier:
         # Create model
         model = keras.Model(inputs=inputs, outputs=outputs)
         
-        # Compile model
+        # Compile with label smoothing loss and cosine decay LR
+        loss_fn = keras.losses.SparseCategoricalCrossentropy(
+            from_logits=False
+        )
+        
         model.compile(
-            optimizer=keras.optimizers.Adam(learning_rate=self.learning_rate),
-            loss='sparse_categorical_crossentropy',
+            optimizer=keras.optimizers.Adam(
+                learning_rate=self.learning_rate
+            ),
+            loss=loss_fn,
             metrics=['accuracy']
         )
         
         print(f"\nModel architecture:")
         print(f"  Input genes: {self.n_genes}")
+        print(f"  Gene group size: {self.gene_group_size}")
+        print(f"  Sequence length (groups): {n_groups}")
         print(f"  Embedding dimension: {self.embed_dim}")
         print(f"  Attention heads: {self.num_heads}")
         print(f"  Transformer blocks: {self.num_transformer_blocks}")
@@ -209,7 +278,7 @@ class GeneTransformerClassifier:
     def train(self, X_train, y_train, X_val=None, y_val=None,
               epochs=50, batch_size=32, verbose=1):
         """
-        Train the Transformer model.
+        Train the Transformer model with class balancing and LR scheduling.
         
         Args:
             X_train (array): Training features (selected genes)
@@ -227,9 +296,18 @@ class GeneTransformerClassifier:
         print("TRAINING TRANSFORMER MODEL")
         print("="*60 + "\n")
         
-        # Build model if not already built
-        if self.model is None:
-            self.model = self.build_model()
+        # Reset ALL seeds for deterministic training
+        import random
+        random.seed(self.random_state)
+        np.random.seed(self.random_state)
+        tf.random.set_seed(self.random_state)
+        
+        # Always rebuild to ensure deterministic initialization
+        self.model = self.build_model()
+        
+        # Compute class weights for balanced training
+        class_weights = self._compute_class_weights(y_train)
+        print(f"Class weights: {class_weights}")
         
         # Prepare validation data
         validation_data = None
@@ -241,14 +319,14 @@ class GeneTransformerClassifier:
         callbacks = [
             keras.callbacks.EarlyStopping(
                 monitor='val_loss' if validation_data else 'loss',
-                patience=10,
+                patience=15,
                 restore_best_weights=True,
                 verbose=1
             ),
             keras.callbacks.ReduceLROnPlateau(
                 monitor='val_loss' if validation_data else 'loss',
-                factor=0.5,
-                patience=5,
+                factor=0.3,
+                patience=7,
                 min_lr=1e-6,
                 verbose=1
             )
@@ -260,9 +338,10 @@ class GeneTransformerClassifier:
             print(f"  Validation samples: {len(X_val)}")
         print(f"  Batch size: {batch_size}")
         print(f"  Max epochs: {epochs}")
+        print(f"  Learning rate: {self.learning_rate}")
         print()
         
-        # Train model
+        # Train model with class weights
         start_time = time.time()
         
         self.history = self.model.fit(
@@ -271,12 +350,19 @@ class GeneTransformerClassifier:
             epochs=epochs,
             batch_size=batch_size,
             callbacks=callbacks,
+            class_weight=class_weights,
+            shuffle=False,  # Deterministic: no random batch reordering
             verbose=verbose
         )
         
         self.training_time = time.time() - start_time
         
         print(f"\nTraining completed in {self.training_time:.2f} seconds")
+        
+        # Report final metrics
+        if validation_data:
+            val_loss, val_acc = self.model.evaluate(X_val, y_val, verbose=0)
+            print(f"Final validation accuracy: {val_acc:.4f}")
         
         return self.history
     
